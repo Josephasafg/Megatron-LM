@@ -34,7 +34,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     save_checkpoint,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.checkpoint import (
-    prepare_checkpoint_state,
+    annotate_optimizer_state,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
     preprocess_state_dict_for_uneven_dtensor,
@@ -238,7 +238,7 @@ def _save_through_stable_path(
     """Save the same state through Megatron-FSDP's stable, gather-based uneven-DTensor helper."""
     model_state_dict = model.state_dict(keep_vars=True)
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    prepare_checkpoint_state(model_state_dict, optimizer_state_dict)
+    annotate_optimizer_state(model_state_dict, optimizer_state_dict)
     model_state_dict = _to_reference_dtensors(model_state_dict, mesh)
     optimizer_state_dict = _to_reference_dtensors(optimizer_state_dict, mesh)
     preprocess_state_dict_for_uneven_dtensor(model_state_dict)
@@ -482,10 +482,10 @@ def test_checkpoint_roundtrip_tied_parameter(distributed_setup, tmp_path_dist_ck
     _assert_optimizer_matches_snapshot(optimizer, optimizer_snapshot)
 
 
-def test_prepare_checkpoint_state_issues_no_collectives(
+def test_annotate_optimizer_state_issues_no_collectives(
     distributed_setup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Preparing the checkpoint state is rank-local.
+    """Annotating the optimizer state is rank-local.
 
     Dropping the stable helper's per-DTensor ``all_gather_object`` is the point of this path, and
     a saved checkpoint cannot show its absence -- :func:`dcp.save` issues collectives of its own --
@@ -500,7 +500,7 @@ def test_prepare_checkpoint_state_issues_no_collectives(
     )
 
     def _fail(*args, **kwargs):
-        raise AssertionError("Preparing the checkpoint state must not issue a collective.")
+        raise AssertionError("Annotating the optimizer state must not issue a collective.")
 
     # Collectives the checkpoint coordinates must not need. Megatron-FSDP's stable helper recovers
     # each shard's offset with one all_gather_object per DTensor; this path reads the layout.
@@ -508,7 +508,7 @@ def test_prepare_checkpoint_state_issues_no_collectives(
         monkeypatch.setattr(dist, name, _fail)
     model_state = model.state_dict(keep_vars=True)
     optimizer_state = get_optimizer_state_dict(model, optimizer)
-    prepare_checkpoint_state(model_state, optimizer_state)
+    annotate_optimizer_state(model_state, optimizer_state)
 
     assert model_state.keys() == global_shapes.keys()
     for key, shape in global_shapes.items():

@@ -37,19 +37,18 @@ from .parameter_group import get_containing_parameter_group, sync_model_weights_
 __all__ = ["save_checkpoint", "load_checkpoint"]
 
 
-def prepare_checkpoint_state(
-    model_state_dict: dict[str, Any], optimizer_state_dict: dict[str, Any] | None = None
+def annotate_optimizer_state(
+    model_state_dict: dict[str, Any], optimizer_state_dict: dict[str, Any]
 ) -> None:
     """Give optimizer state its parameter's checkpoint coordinates, in place.
 
-    ``model_state_dict`` must hold the parameters themselves (``state_dict(keep_vars=True)``),
-    since the coordinates live on the parameter objects. ``optimizer_state_dict`` is keyed by the
-    same FQNs, as :func:`~torch.distributed.checkpoint.state_dict.get_optimizer_state_dict`
+    Only ``optimizer_state_dict`` changes. The sharded parameters already carry their
+    coordinates, set when they were created, and ``model_state_dict`` is only read to find
+    them: it must hold the parameters themselves (``state_dict(keep_vars=True)``), since the
+    coordinates live on the parameter objects. ``optimizer_state_dict`` is keyed by the same
+    FQNs, as :func:`~torch.distributed.checkpoint.state_dict.get_optimizer_state_dict`
     produces it.
     """
-    require_checkpointable_tensor()
-    if optimizer_state_dict is None:
-        return
     for fqn, state in optimizer_state_dict["state"].items():
         parameter = model_state_dict.get(fqn)
         if parameter is None or get_containing_parameter_group(parameter) is None:
@@ -69,9 +68,10 @@ def save_checkpoint(
         optimizer: Optimizer stepping the sharded parameters.
         checkpoint_dir: Destination directory for the DCP checkpoint.
     """
+    require_checkpointable_tensor()
     model_state_dict = model.state_dict(keep_vars=True)
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    prepare_checkpoint_state(model_state_dict, optimizer_state_dict)
+    annotate_optimizer_state(model_state_dict, optimizer_state_dict)
     dcp.save(
         {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
     )
@@ -94,10 +94,11 @@ def load_checkpoint(
         optimizer: Optimizer whose state receives the load.
         checkpoint_dir: Source directory of the DCP checkpoint.
     """
+    require_checkpointable_tensor()
     init_optimizer_state(optimizer)
     model_state_dict = model.state_dict(keep_vars=True)
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    prepare_checkpoint_state(model_state_dict, optimizer_state_dict)
+    annotate_optimizer_state(model_state_dict, optimizer_state_dict)
     dcp.load(
         {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
     )
