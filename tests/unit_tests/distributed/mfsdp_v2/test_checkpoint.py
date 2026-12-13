@@ -7,7 +7,9 @@ comparing resumed losses with uninterrupted training.
 """
 
 import math
+from importlib.util import find_spec
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -17,7 +19,7 @@ from torch import nn
 from torch.distributed.checkpoint import FileSystemReader
 from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import DTensor, Shard
 
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
@@ -32,10 +34,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     save_checkpoint,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.checkpoint import (
-    wrap_checkpoint_state,
-)
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
-    attach_uneven_dtensor_metadata,
+    prepare_checkpoint_state,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
     preprocess_state_dict_for_uneven_dtensor,
@@ -56,6 +55,11 @@ from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
     run_forward_backward_on_microbatches,
 )
 from tests.unit_tests.test_utilities import Utils
+
+pytestmark = pytest.mark.skipif(
+    find_spec("torch.distributed.checkpoint.protocol") is None,
+    reason="Megatron-FSDP v2 checkpoints need PyTorch's CheckpointableTensor protocol.",
+)
 
 
 class _TinyModel(nn.Module):
@@ -211,13 +215,32 @@ def _train_one_step(
     optimizer.step()
 
 
+def _to_reference_dtensors(value: Any, mesh: DeviceMesh) -> Any:
+    """Replace every annotated shard in ``value`` with an equivalent ``Shard(0)`` DTensor."""
+    if isinstance(value, dict):
+        return {key: _to_reference_dtensors(item, mesh) for key, item in value.items()}
+    if not hasattr(value, "global_shape"):
+        return value
+    shape = torch.Size(value.global_shape)
+    return DTensor.from_local(
+        value.detach(),
+        mesh,
+        [Shard(0)],
+        run_check=False,
+        shape=shape,
+        stride=torch.empty(shape, device="meta").stride(),
+    )
+
+
 def _save_through_stable_path(
-    model: nn.Module, optimizer: torch.optim.Optimizer, checkpoint_dir: Path
+    model: nn.Module, optimizer: torch.optim.Optimizer, mesh: DeviceMesh, checkpoint_dir: Path
 ) -> None:
     """Save the same state through Megatron-FSDP's stable, gather-based uneven-DTensor helper."""
     model_state_dict = model.state_dict(keep_vars=True)
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    wrap_checkpoint_state(model_state_dict, optimizer_state_dict)
+    prepare_checkpoint_state(model_state_dict, optimizer_state_dict)
+    model_state_dict = _to_reference_dtensors(model_state_dict, mesh)
+    optimizer_state_dict = _to_reference_dtensors(optimizer_state_dict, mesh)
     preprocess_state_dict_for_uneven_dtensor(model_state_dict)
     preprocess_state_dict_for_uneven_dtensor(optimizer_state_dict)
     dcp.save(
@@ -306,7 +329,7 @@ def _assert_checkpoint_records_global_shapes(
     so a reader that reshards differently sees the right geometry.
 
     Only the global sizes are checked. The per-chunk offsets deliberately are not: dropping the
-    uneven-DTensor metadata does not make them look wrong -- DCP then records exactly the canonical
+    checkpoint coordinates does not make them look wrong -- DCP then records exactly the canonical
     even-``Shard(0)`` chunks (two 8-row chunks for a 16-row parameter that the ranks really split
     9/7), which tile the tensor perfectly while the bytes underneath belong to different rows. That
     self-consistency is why the corruption is silent, and why the value comparison after the load is
@@ -326,7 +349,7 @@ def test_checkpoint_roundtrip_default_placements(
 
     The fc1 group packs ``weight (16, 8)`` and ``bias (16,)`` into one flat buffer, so with >=2
     ranks the per-rank shards do not tile like canonical ``Shard(0)`` (e.g. one rank owns no bias
-    rows), which is what exercises the uneven-DTensor metadata path in :func:`save_checkpoint`. On
+    rows), which is what exercises the checkpoint coordinates in :func:`save_checkpoint`. On
     a single rank the sharding degenerates to one full shard and this is a plain roundtrip sanity
     check. With a bf16 model the optimizer's ``main_weight`` stays fp32, covering the
     mixed-precision master-weight path.
@@ -364,7 +387,7 @@ def test_saved_chunks_match_the_stable_path(distributed_setup, tmp_path_dist_ckp
     """The checkpoint describes the same chunks Megatron-FSDP's stable helper would describe.
 
     The stable helper recovers each shard's offset with one ``all_gather_object`` per DTensor.
-    Deriving the offsets from the parameter layout instead has to describe exactly the same
+    Annotating each shard with offsets from the parameter layout has to describe exactly the same
     chunks, otherwise this path would write checkpoints that differ from the stable path's --
     including the offsets reported for empty shards, which is what makes the two byte-identical.
     """
@@ -381,7 +404,7 @@ def test_saved_chunks_match_the_stable_path(distributed_setup, tmp_path_dist_ckp
         save_checkpoint(model, optimizer, analytic_dir)
         analytic_chunks = _saved_chunks(analytic_dir)
     with TempNamedDir(tmp_path_dist_ckpt / "stable", sync=True) as stable_dir:
-        _save_through_stable_path(model, optimizer, stable_dir)
+        _save_through_stable_path(model, optimizer, mesh, stable_dir)
         stable_chunks = _saved_chunks(stable_dir)
 
     assert analytic_chunks.keys() == stable_chunks.keys()
@@ -459,10 +482,10 @@ def test_checkpoint_roundtrip_tied_parameter(distributed_setup, tmp_path_dist_ck
     _assert_optimizer_matches_snapshot(optimizer, optimizer_snapshot)
 
 
-def test_metadata_attach_issues_no_collectives(
+def test_prepare_checkpoint_state_issues_no_collectives(
     distributed_setup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Attaching the chunk metadata is rank-local.
+    """Preparing the checkpoint state is rank-local.
 
     Dropping the stable helper's per-DTensor ``all_gather_object`` is the point of this path, and
     a saved checkpoint cannot show its absence -- :func:`dcp.save` issues collectives of its own --
@@ -477,18 +500,23 @@ def test_metadata_attach_issues_no_collectives(
     )
 
     def _fail(*args, **kwargs):
-        raise AssertionError("Attaching chunk metadata must not issue a collective.")
+        raise AssertionError("Preparing the checkpoint state must not issue a collective.")
 
-    # Collectives the chunk metadata must not need. Megatron-FSDP's stable helper recovers each
-    # shard's offset with one all_gather_object per DTensor; this path derives it from the layout.
+    # Collectives the checkpoint coordinates must not need. Megatron-FSDP's stable helper recovers
+    # each shard's offset with one all_gather_object per DTensor; this path reads the layout.
     for name in ("all_gather", "all_gather_object", "all_gather_into_tensor", "all_reduce"):
         monkeypatch.setattr(dist, name, _fail)
     model_state = model.state_dict(keep_vars=True)
     optimizer_state = get_optimizer_state_dict(model, optimizer)
-    wrap_checkpoint_state(model_state, optimizer_state)
-    attach_uneven_dtensor_metadata(model, model_state, optimizer_state)
+    prepare_checkpoint_state(model_state, optimizer_state)
 
     assert model_state.keys() == global_shapes.keys()
+    for key, shape in global_shapes.items():
+        assert tuple(model_state[key].global_shape) == tuple(shape), key
+    for fqn, state in optimizer_state["state"].items():
+        for name, value in state.items():
+            if torch.is_tensor(value) and value.ndim > 0:
+                assert value.global_offsets == model_state[fqn].global_offsets, (fqn, name)
 
 
 @pytest.mark.parametrize("ep_size", [1, 2, 4])
@@ -621,7 +649,6 @@ def test_ep_fsdp_checkpoint_roundtrip(
             state["model"] = handle_experts_in_state_dict(
                 state["model"], model.config.num_moe_experts
             )
-            preprocess_state_dict_for_uneven_dtensor(state)
             return state
 
         train(source, source_optimizer)

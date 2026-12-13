@@ -26,8 +26,8 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
+    gradient_to_full_tensor,
 )
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import as_dtensor
 from tests.unit_tests.distributed.mfsdp_v2.training_utils import train_model
 
 _SHARDED = Placements(dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)])
@@ -257,7 +257,7 @@ def test_tied_embedding_and_fused_output_wgrad(distributed_setup):
 
     model(torch.tensor([0], device=device)).sum().backward()
     # The output contributes one everywhere. Looking up token 0 adds 16 to its row.
-    grad = as_dtensor(embedding.weight, embedding.weight.grad).full_tensor()
+    grad = gradient_to_full_tensor(embedding.weight)
     expected = torch.ones_like(grad)
     expected[0] += 16
     torch.testing.assert_close(grad, expected, rtol=0, atol=0)

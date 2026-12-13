@@ -25,12 +25,12 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
+    gradient_to_full_tensor,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.dbuffer import DBuffer
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module_utils import (
     is_in_backward,
 )
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import as_dtensor
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement import (
     BlockAtomic,
     ShardLayout,
@@ -544,5 +544,5 @@ def test_mxfp8_fused_wgrad_matches_reference(distributed_setup, placements):
             expected = reference(x)
         (0.5 * expected.float().square().mean()).backward()
     dist.all_reduce(reference.weight.grad, op=dist.ReduceOp.AVG)
-    grad = as_dtensor(model.weight, model.weight.grad).full_tensor()
+    grad = gradient_to_full_tensor(model.weight)
     torch.testing.assert_close(grad, reference.weight.grad, rtol=1.6e-2, atol=1e-5)

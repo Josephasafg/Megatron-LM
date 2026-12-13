@@ -2,19 +2,16 @@
 
 """``fsdp_dtensor`` checkpoint round-trip tests for the MFSDP v2 MCore optimizer."""
 
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
 import torch.distributed.checkpoint as dcp
-from torch.distributed.tensor import DTensor
 
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
-from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
-    preprocess_state_dict_for_uneven_dtensor,
-)
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
@@ -27,6 +24,11 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.distributed.mfsdp_v2.mcore_utils import destroy_model_parallel
 from tests.unit_tests.test_utilities import Utils
+
+pytestmark = pytest.mark.skipif(
+    find_spec("torch.distributed.checkpoint.protocol") is None,
+    reason="Megatron-FSDP v2 checkpoints need PyTorch's CheckpointableTensor protocol.",
+)
 
 
 @pytest.fixture
@@ -171,37 +173,34 @@ def _tied_parameter_names(model: FullyShardedDataParallel) -> set[str]:
     return {name for names in names_by_parameter.values() if len(names) > 1 for name in names}
 
 
-def _local_numel(value: torch.Tensor) -> int:
-    """Return the number of elements this rank physically holds."""
-    return value.to_local().numel() if isinstance(value, DTensor) else value.numel()
+_COORDINATES = ("global_shape", "global_offsets")
+
+
+def _clone(value: torch.Tensor) -> torch.Tensor:
+    """Clone a tensor's local values along with its checkpoint coordinates, if any."""
+    clone = value.detach().clone()
+    for name in _COORDINATES:
+        if hasattr(value, name):
+            setattr(clone, name, getattr(value, name))
+    return clone
 
 
 def _assert_tensors_identical(expected: torch.Tensor, actual: torch.Tensor, what: str) -> None:
-    """Assert two tensors are bit-identical, checking DTensor global metadata when applicable.
+    """Assert two tensors are bit-identical, including their checkpoint coordinates.
 
-    A checkpoint round trip must reproduce the values exactly, so tolerances are zero. For
-    DTensors it must also reproduce the *global* view: an entry whose global shape or placement
-    changed would be silently wrong even if this rank's local shard happens to match.
+    A checkpoint round trip must reproduce the values exactly, so tolerances are zero. It must
+    also reproduce where a shard sits in its logical tensor: a shard whose global shape or
+    offset changed would be silently wrong even if this rank's local values happen to match.
     """
-    assert type(expected) is type(actual), f"{what}: {type(expected)} became {type(actual)}"
-    if isinstance(expected, DTensor):
-        assert (
-            expected.shape == actual.shape
-        ), f"{what}: global shape {expected.shape} != {actual.shape}"
-        assert expected.placements == actual.placements, f"{what}: placements changed"
-        assert expected.device_mesh == actual.device_mesh, f"{what}: device mesh changed"
-        expected, actual = expected.to_local(), actual.to_local()
+    for name in _COORDINATES:
+        assert getattr(expected, name, None) == getattr(actual, name, None), f"{what}: {name}"
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=f"{what}: value mismatch")
 
 
 def _snapshot_model_state(model: FullyShardedDataParallel) -> dict[str, torch.Tensor]:
-    """Clone the model weights, keyed as the checkpoint state dict is.
-
-    DTensor entries are cloned as DTensors so the comparison can check the global shape and
-    placements, not just this rank's local shard.
-    """
+    """Clone the model weights, keyed as the checkpoint state dict is."""
     return {
-        key: value.clone()
+        key: _clone(value)
         for key, value in model.state_dict_for_save_checkpoint().items()
         if torch.is_tensor(value)
     }
@@ -213,7 +212,7 @@ def _snapshot_optimizer_state(optimizer: FullyShardedOptimizer) -> dict[str, dic
     for param, state in optimizer.optimizer.state.items():
         fqn = get_global_unique_param_name(optimizer.model_chunks, param)
         snapshot[fqn] = {
-            key: (value.clone() if torch.is_tensor(value) else value)
+            key: (_clone(value) if torch.is_tensor(value) else value)
             for key, value in state.items()
         }
     return snapshot
@@ -246,7 +245,7 @@ def _assert_model_matches_snapshot(
     local_nonempty = False
     for key, expected in model_snapshot.items():
         _assert_tensors_identical(expected, current[key], f"model[{key}]")
-        local_nonempty = local_nonempty or _local_numel(expected) > 0
+        local_nonempty = local_nonempty or expected.numel() > 0
     return local_nonempty
 
 
@@ -278,7 +277,7 @@ def test_checkpoint_roundtrip(
 
     The source trains a few steps and is checkpointed the way the training loop does it
     (``state_dict_for_save_checkpoint`` for the model, :meth:`FullyShardedOptimizer.
-    sharded_state_dict` for the optimizer, then the uneven-DTensor preprocessing). The
+    sharded_state_dict` for the optimizer). The
     destination starts from zeroed weights and trains a *different* number of steps, so
     a dropped or mis-serialized ``step`` (and the stale momentum that comes with it)
     fails the comparison instead of matching by construction.
@@ -301,7 +300,7 @@ def test_checkpoint_roundtrip(
 
     model_snapshot = _snapshot_model_state(source_model)
     assert model_snapshot and all(
-        isinstance(model_snapshot[name], DTensor)
+        hasattr(model_snapshot[name], "global_shape")
         for name, _ in source_model.module.named_parameters()
     )
     state_snapshot = _snapshot_optimizer_state(source_optimizer)
@@ -311,9 +310,7 @@ def test_checkpoint_roundtrip(
     if world_size > 1:
         # Ensure the round trip exercises zero-sized local shards.
         empty_local = sum(
-            1
-            for param in source_model.parameters()
-            if param.requires_grad and _local_numel(param) == 0
+            1 for param in source_model.parameters() if param.requires_grad and param.numel() == 0
         )
         empty_local_counts = [None] * world_size
         torch.distributed.all_gather_object(empty_local_counts, empty_local)
@@ -328,7 +325,6 @@ def test_checkpoint_roundtrip(
             "model": source_model.state_dict_for_save_checkpoint(),
             "optimizer": source_optimizer.sharded_state_dict({}),
         }
-        preprocess_state_dict_for_uneven_dtensor(save_state_dict)
         dcp.save(save_state_dict, checkpoint_id=ckpt_dir)
 
         destination_model, destination_optimizer = _build_model_and_optimizer(
@@ -341,8 +337,7 @@ def test_checkpoint_roundtrip(
             "model": destination_model.state_dict_for_save_checkpoint(),
             "optimizer": destination_optimizer.sharded_state_dict({}, is_loading=True),
         }
-        preprocess_state_dict_for_uneven_dtensor(load_state_dict)
-        # DCP writes into the exposed DTensors in place, so the model weights and the
+        # DCP writes into the exposed tensors in place, so the model weights and the
         # optimizer's momentum buffers are restored by this call alone; load_state_dict
         # then reinstalls the param-group hyperparameters.
         dcp.load(load_state_dict, checkpoint_id=ckpt_dir)
@@ -402,7 +397,7 @@ def test_tied_parameter_roundtrip(process_group_collection, tmp_path_dist_ckpt: 
 
     model_snapshot = _snapshot_model_state(source_model)
     assert model_snapshot and all(
-        isinstance(model_snapshot[name], DTensor)
+        hasattr(model_snapshot[name], "global_shape")
         for name, _ in source_model.module.named_parameters()
     )
     state_snapshot = _snapshot_optimizer_state(source_optimizer)
@@ -425,7 +420,6 @@ def test_tied_parameter_roundtrip(process_group_collection, tmp_path_dist_ckpt: 
             len(tied_fqns & optimizer_state_dict["state"].keys()) == 1
         ), "A tied parameter has one optimizer state entry, so it must be saved under one FQN"
 
-        preprocess_state_dict_for_uneven_dtensor(save_state_dict)
         dcp.save(save_state_dict, checkpoint_id=ckpt_dir)
 
         destination_model, destination_optimizer = _build_tied_model_and_optimizer(
@@ -438,7 +432,6 @@ def test_tied_parameter_roundtrip(process_group_collection, tmp_path_dist_ckpt: 
             "model": destination_model.state_dict_for_save_checkpoint(),
             "optimizer": destination_optimizer.sharded_state_dict({}, is_loading=True),
         }
-        preprocess_state_dict_for_uneven_dtensor(load_state_dict)
         dcp.load(load_state_dict, checkpoint_id=ckpt_dir)
         destination_model.load_state_dict(load_state_dict["model"])
         destination_optimizer.load_state_dict(load_state_dict["optimizer"])

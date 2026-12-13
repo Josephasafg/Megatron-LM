@@ -22,12 +22,12 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
+from torch.distributed.tensor import Partial, Replicate, Shard
 from torch.distributed.tensor.placement_types import Placement
 
 from . import layout_builder
 from .layout import GlobalLayout, Shape, non_leading_numel
-from .placement import BlockAtomic, ShardLayout, TensorAtomic, to_dtensor_placements
+from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
 
 if TYPE_CHECKING:
@@ -87,13 +87,12 @@ class DBuffer:
 
     DBuffer is analogous to DTensor, but manages a group of logical tensors in
     one local storage tensor. It stores enough metadata to return per-tensor
-    views, redistribute the buffer across mesh axes, and materialize per-tensor
-    DTensors for optimizer state or distributed checkpointing.
+    views, locate them in their logical tensors, and redistribute the buffer
+    across mesh axes.
     """
 
-    # DBuffer owns only the data-parallel sub-mesh. Higher-level callers, such as
-    # FsdpParameterGroup, should extend returned DTensors with tensor-parallel mesh axes
-    # because TP sharding metadata lives on nn.Parameter in MCore/TransformerEngine.
+    # DBuffer owns only the data-parallel sub-mesh. Tensor-parallel sharding metadata
+    # lives on nn.Parameter in MCore/TransformerEngine.
     mesh: DeviceMesh
     placements: tuple[Placement, ...]
     layout: GlobalLayout
@@ -660,14 +659,14 @@ class DBuffer:
             0, owned_range.buffer_relative_offset, owned_range.numel
         ).view(local_shape)
 
-    def get_dtensor(self, index: int) -> DTensor:
-        """Return logical tensor ``index`` as a DTensor."""
-        local_tensor = self.get_tensor_view(index)
-        return DTensor.from_local(
-            local_tensor=local_tensor,
-            device_mesh=self.mesh,
-            placements=to_dtensor_placements(self.placements),
-            run_check=False,
-            shape=self.layout.tensor_shapes[index],
-            stride=local_tensor.stride(),
-        )
+    def get_row_offset(self, index: int) -> int:
+        """Return the dim-0 row of logical tensor ``index`` where this rank's view starts.
+
+        Every placement keeps a rank's view of a tensor to whole, contiguous dim-0 rows.
+        Returns 0 when this rank holds none of the tensor.
+        """
+        owned_range = self._get_owned_range(index)
+        if owned_range is None:
+            return 0
+        row_size = non_leading_numel(self.layout.tensor_shapes[index])
+        return owned_range.tensor_relative_offset // row_size

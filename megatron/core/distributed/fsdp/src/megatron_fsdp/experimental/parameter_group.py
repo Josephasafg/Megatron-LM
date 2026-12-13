@@ -24,17 +24,18 @@ import torch
 import torch.distributed._symmetric_memory as symm_mem
 from torch import nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import DTensor, Partial, Replicate
+from torch.distributed.tensor import Partial, Replicate
 from torch.distributed.tensor.placement_types import Placement
 
 from ..mixed_precision import MixedPrecisionPolicy
 from ..utils import HAVE_TE
 from . import layout_builder
+from .checkpointable import set_checkpoint_coordinates
 from .dbuffer import DBuffer
 from .layout import GlobalLayout
 from .module_utils import copy_parameter_attributes, get_parameter_owner
 from .phase import Phase
-from .placement import BlockAtomic, RowAtomic, ShardLayout, TensorAtomic, to_dtensor_placements
+from .placement import BlockAtomic, RowAtomic, ShardLayout, TensorAtomic
 
 # HAVE_TE is a runtime flag, so mypy considers both branches and rejects their
 # different class definitions and function signatures. TYPE_CHECKING selects
@@ -441,6 +442,13 @@ class FsdpParameterGroup:
                 self.main_weight.get_tensor_view(index), requires_grad=parameter.requires_grad
             )
             copy_parameter_attributes(parameter, sharded_parameter)
+            # The layout fixes where this shard sits in the logical parameter, so DCP can
+            # checkpoint the sharded parameter as is.
+            set_checkpoint_coordinates(
+                sharded_parameter,
+                self.main_weight.layout.tensor_shapes[index],
+                self.main_weight.get_row_offset(index),
+            )
             if main_grad_dtype:
                 sharded_parameter.grad_dtype = main_grad_dtype
             setattr(sharded_parameter, _CONTAINING_PARAMETER_GROUP_ATTR, ref(self))
@@ -857,30 +865,3 @@ def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGrou
     if parameter_group_ref is None:
         return None
     return parameter_group_ref()
-
-
-def as_dtensor(parameter: nn.Parameter, tensor: torch.Tensor | None = None) -> DTensor:
-    """Wrap the detached weight or a supplied local tensor using the parameter's layout.
-
-    ``tensor`` must be laid out like the parameter's local shard, e.g. elementwise optimizer
-    state such as Adam's ``exp_avg``. Factored state with a different shape is not supported.
-    """
-    group = get_containing_parameter_group(parameter)
-    if group is None or (index := group.get_index(parameter)) is None:
-        raise ValueError("as_dtensor() expects a sharded parameter owned by Megatron-FSDP.")
-    buffer = group.main_weight
-    if tensor is None:
-        tensor = parameter.detach()
-    elif tensor.shape != parameter.shape:
-        raise ValueError(
-            f"as_dtensor() expects a tensor shaped like the parameter's local shard "
-            f"{tuple(parameter.shape)}, got {tuple(tensor.shape)}."
-        )
-    return DTensor.from_local(
-        local_tensor=tensor,
-        device_mesh=buffer.mesh,
-        placements=to_dtensor_placements(buffer.placements),
-        run_check=False,
-        shape=buffer.layout.tensor_shapes[index],
-        stride=tensor.stride(),
-    )
