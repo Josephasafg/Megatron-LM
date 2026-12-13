@@ -90,8 +90,35 @@ def split_checkpointable_tensor(
 ) -> list[torch.Tensor]:
     """Split a checkpointable shard into storage-sharing views, one per logical section.
 
-    Each view is placed in its own section's coordinates, so a fused parameter such as SwiGLU's
-    ``linear_fc1`` can be saved and loaded as separate logical tensors.
+    This exists only for checkpoint compatibility. Megatron-FSDP v2 itself could save a fused
+    parameter whole: its coordinates already describe it. But the ``fsdp_dtensor`` checkpoint
+    format, shared with Megatron-FSDP v1, stores fused parameters as their logical parts, so
+    that a checkpoint loads at a different tensor-parallel size. For example:
+
+    - SwiGLU's ``linear_fc1.weight`` is saved as ``linear_fc1.weight_w`` and
+      ``linear_fc1.weight_v``.
+    - Gated DeltaNet's ``in_proj.weight`` is saved as its query, key, value, gate, beta and
+      alpha projections.
+
+    Splitting the same way lets a v2 run load a v1 checkpoint and vice versa.
+
+    Each view is placed in its own section's coordinates. Take a ``(16, 4)`` ``linear_fc1``
+    whose rows 0-7 are ``w`` and rows 8-15 are ``v``, and a rank holding rows 6-10:
+
+    - the ``w`` view is the shard's rows 0-1, with global shape ``(8, 4)`` and offset ``(6, 0)``;
+    - the ``v`` view is the shard's rows 2-4, with global shape ``(8, 4)`` and offset ``(0, 0)``.
+
+    A section the shard does not reach gets an empty view. The views alias the shard, so a
+    checkpoint load writes straight into the fused parameter.
+
+    Args:
+        tensor: A shard annotated by :func:`set_checkpoint_coordinates`.
+        split_sizes: Section sizes along ``dim`` of the logical tensor. They must sum to its
+            size there.
+        dim: The dimension to split.
+
+    Returns:
+        One annotated view per section, in order.
     """
     shape = tensor.global_shape
     if sum(split_sizes) != shape[dim]:

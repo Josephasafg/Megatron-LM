@@ -582,11 +582,16 @@ def handle_gdn_in_state_dict(model, model_state_dict, optimizer_state_dict):
 
 
 def split_fused_fsdp_param(data, dist_param, split_sizes, is_expert_param=False, split_dim=0):
-    """Split a fused Megatron-FSDP parameter along ``split_dim`` into per-section DTensors.
+    """Split a fused Megatron-FSDP parameter along ``split_dim`` into per-section tensors.
+
+    The sections are DTensors for Megatron-FSDP v1 and annotated local tensors for v2 (see
+    :func:`split_checkpointable_tensor`). The split exists only so that the checkpoint stores
+    each logical part separately, which keeps it loadable across tensor-parallel sizes and
+    across Megatron-FSDP versions.
 
     ``split_sizes`` are given in full, tensor-parallel-unsharded units along ``split_dim``
-    (so they can be taken straight from the module config) and are scaled down to this
-    rank's TP shard internally.
+    (so they can be taken straight from the module config). For v1 they are scaled down to
+    this rank's TP shard internally; v2 shards data-parallel only, so they apply as given.
 
     The returned tensors alias the fused parameter's storage, so a save reads the fused
     values and an in-place load writes back into the fused parameter.
