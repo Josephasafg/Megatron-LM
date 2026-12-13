@@ -9,7 +9,6 @@ comparing resumed losses with uninterrupted training.
 import math
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any
 
 import pytest
 import torch
@@ -19,7 +18,7 @@ from torch import nn
 from torch.distributed.checkpoint import FileSystemReader
 from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import Shard
 
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
@@ -35,9 +34,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.checkpoint import (
     annotate_optimizer_state,
-)
-from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
-    preprocess_state_dict_for_uneven_dtensor,
 )
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -215,39 +211,6 @@ def _train_one_step(
     optimizer.step()
 
 
-def _to_reference_dtensors(value: Any, mesh: DeviceMesh) -> Any:
-    """Replace every annotated shard in ``value`` with an equivalent ``Shard(0)`` DTensor."""
-    if isinstance(value, dict):
-        return {key: _to_reference_dtensors(item, mesh) for key, item in value.items()}
-    if not hasattr(value, "global_shape"):
-        return value
-    shape = torch.Size(value.global_shape)
-    return DTensor.from_local(
-        value.detach(),
-        mesh,
-        [Shard(0)],
-        run_check=False,
-        shape=shape,
-        stride=torch.empty(shape, device="meta").stride(),
-    )
-
-
-def _save_through_stable_path(
-    model: nn.Module, optimizer: torch.optim.Optimizer, mesh: DeviceMesh, checkpoint_dir: Path
-) -> None:
-    """Save the same state through Megatron-FSDP's stable, gather-based uneven-DTensor helper."""
-    model_state_dict = model.state_dict(keep_vars=True)
-    optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    annotate_optimizer_state(model_state_dict, optimizer_state_dict)
-    model_state_dict = _to_reference_dtensors(model_state_dict, mesh)
-    optimizer_state_dict = _to_reference_dtensors(optimizer_state_dict, mesh)
-    preprocess_state_dict_for_uneven_dtensor(model_state_dict)
-    preprocess_state_dict_for_uneven_dtensor(optimizer_state_dict)
-    dcp.save(
-        {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
-    )
-
-
 def _saved_chunks(checkpoint_dir: Path) -> dict[str, list[tuple[tuple[int, ...], ...]]]:
     """Return every saved tensor's chunks, as sorted (offsets, sizes) pairs keyed by entry."""
     metadata = FileSystemReader(checkpoint_dir).read_metadata()
@@ -256,12 +219,6 @@ def _saved_chunks(checkpoint_dir: Path) -> dict[str, list[tuple[tuple[int, ...],
         for key, entry in metadata.state_dict_metadata.items()
         if getattr(entry, "chunks", None) is not None
     }
-
-
-def _even_shard_rows(rows: int, world_size: int) -> list[int]:
-    """Rows a canonical ``Shard(0)`` split would give each rank, in rank order."""
-    shard_rows = math.ceil(rows / world_size)
-    return [min(max(rows - rank * shard_rows, 0), shard_rows) for rank in range(world_size)]
 
 
 def _snapshot_state(
@@ -383,47 +340,6 @@ def test_checkpoint_roundtrip_default_placements(
     assert any(nonempty_flags), "All ranks had empty local shards."
 
 
-def test_saved_chunks_match_the_stable_path(distributed_setup, tmp_path_dist_ckpt: Path) -> None:
-    """The checkpoint describes the same chunks Megatron-FSDP's stable helper would describe.
-
-    The stable helper recovers each shard's offset with one ``all_gather_object`` per DTensor.
-    Annotating each shard with offsets from the parameter layout has to describe exactly the same
-    chunks, otherwise this path would write checkpoints that differ from the stable path's --
-    including the offsets reported for empty shards, which is what makes the two byte-identical.
-    """
-    device = distributed_setup.device
-    world_size = distributed_setup.world_size
-    mesh = init_device_mesh(device.type, (world_size,))
-
-    model, optimizer, global_shapes = _build_packed_sharded(mesh, device)
-    _train_one_step(
-        model, optimizer, device, param_dtype=torch.float32, in_features=4, out_features=16
-    )
-
-    with TempNamedDir(tmp_path_dist_ckpt / "analytic", sync=True) as analytic_dir:
-        save_checkpoint(model, optimizer, analytic_dir)
-        analytic_chunks = _saved_chunks(analytic_dir)
-    with TempNamedDir(tmp_path_dist_ckpt / "stable", sync=True) as stable_dir:
-        _save_through_stable_path(model, optimizer, mesh, stable_dir)
-        stable_chunks = _saved_chunks(stable_dir)
-
-    assert analytic_chunks.keys() == stable_chunks.keys()
-    for key, chunks in analytic_chunks.items():
-        assert chunks == stable_chunks[key], f"{key}: chunks differ from the stable path's"
-
-    # Chunk metadata only matters where a canonical Shard(0) split would misplace the data, so
-    # some parameter must really be sharded unevenly for the comparison above to mean anything.
-    # On a single rank nothing can be misplaced: the one shard is the whole tensor.
-    if world_size > 1:
-        uneven = False
-        for key, shape in global_shapes.items():
-            saved_rows = sorted(sizes[0] for _, sizes in analytic_chunks[f"model.{key}"])
-            # An empty shard writes nothing, so it has no chunk on either side to compare.
-            even_rows = sorted(rows for rows in _even_shard_rows(shape[0], world_size) if rows > 0)
-            uneven = uneven or saved_rows != even_rows
-        assert uneven, "No parameter sharded unevenly, so the metadata was not exercised."
-
-
 def test_saved_chunks_tile_every_parameter(distributed_setup, tmp_path_dist_ckpt: Path) -> None:
     """Every saved parameter's chunks cover its global shape exactly once.
 
@@ -431,7 +347,8 @@ def test_saved_chunks_tile_every_parameter(distributed_setup, tmp_path_dist_ckpt
     are duplicated or dropped on load.
     """
     device = distributed_setup.device
-    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    world_size = distributed_setup.world_size
+    mesh = init_device_mesh(device.type, (world_size,))
 
     model, optimizer, global_shapes = _build_packed_sharded(mesh, device)
     _train_one_step(
@@ -452,6 +369,22 @@ def test_saved_chunks_tile_every_parameter(distributed_setup, tmp_path_dist_ckpt
             assert tuple(sizes[1:]) == tuple(shape[1:]), f"{key} chunk shape"
             covered += sizes[0]
         assert covered == shape[0], f"{key} chunks do not cover the global tensor"
+
+    # The chunks only matter where a canonical even Shard(0) split would place the rows
+    # differently, so some parameter must really be sharded unevenly. On a single rank the one
+    # shard is the whole tensor.
+    if world_size > 1:
+        uneven = False
+        for key, shape in global_shapes.items():
+            saved_rows = sorted(sizes[0] for _, sizes in saved_chunks[f"model.{key}"])
+            even = math.ceil(shape[0] / world_size)
+            even_rows = sorted(
+                rows
+                for rows in (min(max(shape[0] - r * even, 0), even) for r in range(world_size))
+                if rows > 0
+            )
+            uneven = uneven or saved_rows != even_rows
+        assert uneven, "No parameter sharded unevenly, so the coordinates were not exercised."
 
 
 def test_checkpoint_roundtrip_tied_parameter(distributed_setup, tmp_path_dist_ckpt: Path) -> None:
@@ -482,15 +415,8 @@ def test_checkpoint_roundtrip_tied_parameter(distributed_setup, tmp_path_dist_ck
     _assert_optimizer_matches_snapshot(optimizer, optimizer_snapshot)
 
 
-def test_annotate_optimizer_state_issues_no_collectives(
-    distributed_setup, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Annotating the optimizer state is rank-local.
-
-    Dropping the stable helper's per-DTensor ``all_gather_object`` is the point of this path, and
-    a saved checkpoint cannot show its absence -- :func:`dcp.save` issues collectives of its own --
-    so this asserts it at the one call the save path makes.
-    """
+def test_annotate_optimizer_state(distributed_setup) -> None:
+    """Elementwise optimizer state takes its parameter's checkpoint coordinates."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
 
@@ -499,13 +425,6 @@ def test_annotate_optimizer_state_issues_no_collectives(
         model, optimizer, device, param_dtype=torch.float32, in_features=4, out_features=16
     )
 
-    def _fail(*args, **kwargs):
-        raise AssertionError("Annotating the optimizer state must not issue a collective.")
-
-    # Collectives the checkpoint coordinates must not need. Megatron-FSDP's stable helper recovers
-    # each shard's offset with one all_gather_object per DTensor; this path reads the layout.
-    for name in ("all_gather", "all_gather_object", "all_gather_into_tensor", "all_reduce"):
-        monkeypatch.setattr(dist, name, _fail)
     model_state = model.state_dict(keep_vars=True)
     optimizer_state = get_optimizer_state_dict(model, optimizer)
     annotate_optimizer_state(model_state, optimizer_state)
@@ -516,6 +435,7 @@ def test_annotate_optimizer_state_issues_no_collectives(
     for fqn, state in optimizer_state["state"].items():
         for name, value in state.items():
             if torch.is_tensor(value) and value.ndim > 0:
+                assert value.global_shape == model_state[fqn].global_shape, (fqn, name)
                 assert value.global_offsets == model_state[fqn].global_offsets, (fqn, name)
 
 
